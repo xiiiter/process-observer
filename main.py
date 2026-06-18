@@ -1,7 +1,7 @@
 """
 =============================================================================
-  PROCESS MONITOR PRO v3.0
-  Monitor Avançado de Processos — UI Web Estilo Apple
+  PROCESS MONITOR
+  Monitor Avançado de Processos 
 =============================================================================
 """
 
