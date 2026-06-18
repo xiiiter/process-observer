@@ -38,6 +38,10 @@ import urllib.request
 import urllib.error
 from datetime import datetime
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 
 # ─────────────────────────────────────────────────
 #  CORES ANSI

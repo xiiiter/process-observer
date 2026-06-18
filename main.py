@@ -5,20 +5,39 @@
 =============================================================================
 """
 
-import psutil, time, json, threading, logging, os, hashlib, socket
-import platform, subprocess, signal, sys
+import argparse
+import hashlib
+import json
+import logging
+import os
+import platform
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
 from datetime import datetime
 from collections import deque, defaultdict
 from http.server import HTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
 from urllib.parse import urlparse, parse_qs
-import argparse
+
+import psutil
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 VERSION          = "3.0.0"
-DEFAULT_PROCESS  = "Xeno.exe"
+DEFAULT_PROCESS  = "python.exe" if platform.system() == "Windows" else "python3"
+DEFAULT_HOST     = "127.0.0.1"
 UI_PORT          = 8888
 MONITOR_INTERVAL = 2
 MAX_LOG_ENTRIES  = 1000
 MAX_ALERT_ENTRIES= 500
+BASE_DIR         = Path(__file__).resolve().parent
+LOG_DIR          = BASE_DIR / "logs"
 
 SUSPICIOUS_PATHS = [
     "Google\\Chrome","Mozilla\\Firefox","Microsoft\\Edge","Opera","Brave",
@@ -51,8 +70,8 @@ SUSPICIOUS_DNS_KEYWORDS = [
     "discordapp","webhook","bit.ly","tinyurl",
 ]
 
-os.makedirs("logs", exist_ok=True)
-log_filename = f"logs/monitor_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+LOG_DIR.mkdir(exist_ok=True)
+log_filename = LOG_DIR / f"monitor_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
 logging.basicConfig(
     level=logging.DEBUG,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -75,7 +94,7 @@ DEFAULT_SETTINGS = {
     "cpu_alert_threshold":    80,
     "mem_alert_threshold_mb": 500,
     "net_alert_threshold_kbps": 2048,
-    "show_env_vars":          True,
+    "show_env_vars":          False,
     "show_dll_list":          True,
     "show_threads_panel":     True,
     "auto_scroll_alerts":     True,
@@ -89,7 +108,7 @@ DEFAULT_SETTINGS = {
     "track_network":          True,
 }
 
-SETTINGS_FILE = "monitor_settings.json"
+SETTINGS_FILE = BASE_DIR / "monitor_settings.json"
 
 def load_settings() -> dict:
     try:
@@ -545,6 +564,11 @@ def collect_process_details(proc: psutil.Process) -> dict:
             else:
                 d["env_vars"]      = {"(desativado)": "Configure em Personalizar"}
             try:
+                net_connections = (
+                    proc.net_connections(kind="all")
+                    if hasattr(proc, "net_connections")
+                    else proc.connections(kind="all")
+                )
                 d["connections"]   = [
                     {
                         "fd":     c.fd,
@@ -554,7 +578,7 @@ def collect_process_details(proc: psutil.Process) -> dict:
                         "raddr":  f"{c.raddr.ip}:{c.raddr.port}" if c.raddr else "",
                         "status": c.status,
                     }
-                    for c in proc.connections(kind="all")
+                    for c in net_connections
                 ]
             except Exception:
                 d["connections"]   = []
@@ -823,7 +847,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type","application/json; charset=utf-8")
         self.send_header("Content-Length", len(body))
-        self.send_header("Access-Control-Allow-Origin","*")
         self.end_headers()
         self.wfile.write(body)
 
@@ -854,7 +877,7 @@ class Handler(BaseHTTPRequestHandler):
                                   "mem_pct":round(px.info["memory_percent"] or 0,2)})
                 except Exception:
                     pass
-            self.send_json({"processes": sorted(procs, key=lambda x: x["name"].lower())})
+            self.send_json({"processes": sorted(procs, key=lambda x: (x["name"] or "").lower())})
         elif path == "/api/connections":
             self.send_json({"connections": [{"key":str(k),**v} for k,v in state.known_connections.items()]})
         elif path == "/api/files":
@@ -958,9 +981,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin","*")
-        self.send_header("Access-Control-Allow-Methods","GET,POST,OPTIONS")
-        self.send_header("Access-Control-Allow-Headers","Content-Type")
+        self.send_header("Allow","GET,POST,OPTIONS")
         self.end_headers()
 
 
@@ -971,8 +992,10 @@ class Handler(BaseHTTPRequestHandler):
 def parse_args():
     p = argparse.ArgumentParser(description=f"Process Monitor Pro v{VERSION}")
     p.add_argument("--process","-p", default=DEFAULT_PROCESS)
+    p.add_argument("--host",          default=DEFAULT_HOST)
     p.add_argument("--port","-P",    type=int, default=UI_PORT)
     p.add_argument("--no-ui",        action="store_true")
+    p.add_argument("--no-browser",   action="store_true")
     p.add_argument("--interval","-i",type=float, default=MONITOR_INTERVAL)
     p.add_argument("--autostart","-a",action="store_true")
     return p.parse_args()
@@ -995,21 +1018,23 @@ def main():
         monitoring_loop()
         return
     try:
-        server = HTTPServer(("0.0.0.0", args.port), Handler)
+        server = HTTPServer((args.host, args.port), Handler)
     except OSError as e:
-        logger.error(f"Porta {args.port} indisponivel: {e}")
+        logger.error(f"Nao foi possivel iniciar em {args.host}:{args.port}: {e}")
         sys.exit(1)
-    url = f"http://localhost:{args.port}"
+    display_host = "localhost" if args.host in ("127.0.0.1", "0.0.0.0", "::1") else args.host
+    url = f"http://{display_host}:{args.port}"
     print(f"\n  Process Monitor Pro v{VERSION}")
     print(f"  UI  : {url}")
     print(f"  Log : {log_filename}")
     print(f"  Ctrl+C para encerrar\n")
-    try:
-        if platform.system()=="Windows":   os.startfile(url)
-        elif platform.system()=="Darwin":  subprocess.Popen(["open",url])
-        else: subprocess.Popen(["xdg-open",url],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-    except Exception:
-        pass
+    if not args.no_browser:
+        try:
+            if platform.system()=="Windows":   os.startfile(url)
+            elif platform.system()=="Darwin":  subprocess.Popen(["open",url])
+            else: subprocess.Popen(["xdg-open",url],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
     if args.autostart:
         state.target_process = args.process
         state.running = True
